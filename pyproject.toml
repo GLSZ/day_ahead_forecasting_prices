@@ -16,6 +16,9 @@ dependencies = [
     "pyarrow>=14",
     "pyyaml>=6",
     "matplotlib>=3.8",
+    "lightgbm>=4.0",
+    "streamlit>=1.40",
+    "plotly>=5.20",
 ]
 
 [project.optional-dependencies]

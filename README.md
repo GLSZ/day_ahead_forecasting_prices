@@ -1,73 +1,113 @@
 # Day-Ahead Electricity Price Forecasting — European Bidding Zones
 
-D+1 hourly forecast of SDAC day-ahead prices for **FR, DE-LU, BE, NL**, built only on information available before gate closure. This repository contains **step 1**: data-quality controls, leakage-safe feature engineering, naive baselines and regularised linear models, segmented evaluation, empirical prediction intervals and economic-consistency tests.
+D+1 hourly forecast of SDAC day-ahead prices for **FR, DE-LU, BE, NL**, built only on information available before gate closure. The pipeline covers:
 
-> **Data source**: public [Energy-Charts API](https://api.energy-charts.info) (Fraunhofer ISE), licence **CC BY 4.0**. It provides SDAC prices per bidding zone and the day-ahead load / solar / wind forecasts published by TSOs. No proprietary data is used.
+- data-quality controls and leakage-safe features, including gas and carbon prices;
+- naive baselines, regularised linear models and LightGBM, per zone or global;
+- monthly rolling re-training and rolling conformal prediction intervals;
+- economic-consistency tests and SHAP;
+- a local interactive dashboard.
+
+> **Data sources**
+> - [Energy-Charts API](https://api.energy-charts.info) (Fraunhofer ISE), licence **CC BY 4.0**: SDAC prices per bidding zone and the day-ahead load / solar / wind forecasts published by TSOs.
+> - Yahoo Finance public chart API, **personal use only**: daily closes of the front-month Dutch TTF future (`TTF=F`) and of a physically backed EUA ETC (`CO2.L`, a proxy for the EUA price).
+>
+> Downloaded data stays in `data/` and is never committed.
 
 ## Pipeline
 
 ```
-configs/step1.yaml ─► ingestion ─► quality ─► preparation ─► features ─► leakage checks
-                     (API+cache)  (per zone)  (hourly grid)  (registry)   (a)(b)(c)
-        ─► chronological split + walk-forward CV ─► baselines / Ridge / Elastic Net / Ridge-delta
-        ─► metrics by segment ─► P10/P50/P90 ─► economic tests ─► figures ─► Parquet / Delta / MLflow
+configs/step1.yaml ─► incremental ingestion ─► quality ─► hourly grid ─► features + fuels ─► leakage checks
+   ─► chronological split + walk-forward CV ─► baselines / Ridge / Elastic Net / LightGBM (zone & global)
+   ─► monthly rolling re-training ─► metrics by segment ─► static & rolling-conformal P10/P50/P90
+   ─► economic tests + SHAP ─► Parquet outputs ─► Streamlit dashboard
 ```
 
 | Package (`src/dayahead/`) | Role |
 | --- | --- |
-| `config.py` | Loads and validates the YAML config (zones, dates, horizon, availability rules, grids) |
-| `ingestion/` | Energy-Charts client (retry, chunking), local Parquet cache, raw-schema validation |
-| `quality/` | Per-zone quality table: duplicates, gaps, extremes (robust z-score), negative prices, 60→15 min break, 23/25-hour days |
+| `ingestion/` | Energy-Charts client (rate-limit aware), Yahoo fuel closes, **incremental raw store**: one Parquet file per series plus the coverage already downloaded |
+| `quality/` | Per-zone quality table: duplicates, gaps, robust extremes, negative prices, 60→15 min break, 23/25-hour days |
 | `preparation/` | Local time and DST, national holidays, complete UTC hourly grid, deduplication, quality flags (target never imputed) |
-| `features/` | Calendar (cyclic encoding), price lags D-1/D-2/D-7, rolling stats, neighbour prices, fundamentals, **feature registry** |
-| `features/leakage.py` | (a) availability of each source vs forecast creation time, (b) perturbation test on day-D prices, (c) correlation screen |
-| `modeling/` | Chronological train/val/test split, expanding-window CV, per-zone Ridge / Elastic Net / Ridge-delta pipelines |
-| `evaluation/` | MAE, RMSE, MedAE, bias, WAPE, sMAPE, R², P90 error, sign accuracy, negative / high-price recall; intervals; economic tests |
-| `reporting/`, `tracking/` | Figures, Parquet outputs (Delta on Databricks if configured), optional MLflow logging |
+| `features/` | Calendar, price lags and rolling statistics, neighbour prices, fundamentals, **fuels** (TTF, EUA, CCGT short-run marginal cost, 7-day changes), **feature registry** |
+| `features/leakage.py` | Availability of each source vs forecast creation time, perturbation test on day-D prices, correlation screen |
+| `modeling/` | Chronological split, expanding-window CV, model specs from config, static fit, **monthly rolling re-training** |
+| `evaluation/` | Segmented metrics, **rolling conformal intervals**, economic shock tests (load, wind, gas), **SHAP** (LightGBM TreeSHAP) |
 | `pipeline.py` | End-to-end orchestration and CLI |
+| `app/dashboard.py` | Local Streamlit + Plotly dashboard |
 
 ## Key modelling choices
 
-- **Forecast creation time**: D-1 11:00 Europe/Brussels, before the 12:00 CET gate closure. Every feature carries its latest source day `D-k` in a registry. A feature is **automatically excluded** if its source is published after that time.
-- **No leakage by construction**: price windows stop at D-1. Imputation and scaling are fitted on train only. Hyperparameters are chosen by walk-forward CV inside train, and the model is selected on validation. Test is never used for choices.
-- **Hourly modelling**: since 1 Oct 2025, quarter-hour prices are averaged to hourly values and the native step is kept. DST days (23 h / 25 h) are handled in local time.
-- **Ridge-delta**: the target is `price − mean price of the last 7 days`. This variant reduces sensitivity to price-level shifts.
+- **Forecast creation time**: D-1 11:00 Europe/Brussels, before the 12:00 CET gate closure. Every feature declares its source and latest source day in a registry. Any feature published after that time is excluded automatically.
+- **Fuels as of D-2**: the last available close is that of a trading day ≤ D-2. From it we derive:
+  - the CCGT short-run marginal cost, `SRMC = TTF / 0.5 + 0.37 × EUA` ;
+  - 7-day changes of each fuel price ;
+  - an interaction with the residual-load share.
+- **Delta target**: some models predict `price − mean price of the last 7 days`. This is essential for LightGBM, which cannot extrapolate beyond the price levels seen in training.
+- **Per-zone vs global**: LightGBM is trained either per zone or once for all zones, with the zone as a categorical feature.
+- **Rolling re-training**: at the start of every month of validation and test, each model is re-fitted on all prior data, with the hyperparameters selected on train. Only data available at that date is used.
+- **Rolling conformal intervals**: P10/P50/P90 come from the quantiles of out-of-sample residuals over the previous 28 days. The static intervals, calibrated once on validation, are kept for comparison.
+- **Selection on validation only**: hyperparameters are tuned by walk-forward CV inside train, and the model is chosen on validation MAE. The test set is never used for choices.
 
 ## Results (run of 28/11/2026, 4 zones, 01/2023 → 11/2026)
 
-Split: train 2023-01-29 → 2025-10-03, validation 2025-10-04 → 2026-05-01, test 2026-05-02 → 2026-11-27. 57/57 features pass the leakage checks.
+Split: train 2023-01-29 → 2025-10-03, validation 2025-10-04 → 2026-05-01, test 2026-05-02 → 2026-11-27. 64/64 features pass the leakage checks. During the test period, gas prices roughly double and day-ahead prices follow.
 
-| Model | MAE val (€/MWh) | MAE test (€/MWh) | Bias test |
-| --- | --- | --- | --- |
-| Elastic Net (selected on val) | **16.0** | 34.0 | −23.5 |
-| Ridge | 16.3 | 31.7 | −21.6 |
-| Ridge-delta | 16.3 | **30.1** | −18.0 |
-| Persistence D-1 | 25.0 | 34.2 | −1.5 |
-| Persistence D-7 | 32.7 | 49.5 | −6.8 |
-| Historical mean (zone, weekday, hour) | 31.2 | 69.4 | −51.8 |
+| Model | MAE val | MAE test | Bias test | P10–P90 coverage test (rolling conformal / static) |
+| --- | --- | --- | --- | --- |
+| **LightGBM global, rolling** (selected on val) | **14.2** | 26.6 | **−3.5** | 74% / 54% |
+| LightGBM per zone | 14.4 | 33.9 | −21.4 | 75% / 42% |
+| LightGBM global | 14.5 | 29.9 | −11.4 | 75% / 48% |
+| Ridge, rolling | 15.6 | **24.3** | −9.8 | 78% / 60% |
+| Elastic Net | 15.6 | 29.3 | −17.8 | 77% / 50% |
+| Ridge | 15.7 | 28.0 | −16.8 | 77% / 51% |
+| Persistence D-1 | 25.0 | 34.2 | −1.5 | 78% / 70% |
 
-**Reading.** Linear models beat persistence by about 35% on validation. The gap mostly disappears on the test period, where prices rise sharply. Without fuel prices (gas, CO₂), the models under-forecast systematically: bias of −18 to −24 €/MWh. Validation-calibrated P10–P90 intervals cover only about 50% of test hours, against an 80% target. Economic tests: 113 PASS, 4 WARN, 4 FAIL. All non-PASS results come from the historical-mean baseline, which never predicts negative prices. For the linear models, higher forecast load raises the price and higher wind lowers it.
+MAE and bias in €/MWh, all zones.
+
+**Reading**
+
+- **Fuels** improve every model. Before fuels were added, the best validation MAE was 16.0 and the best test MAE 30.1.
+- **Monthly re-training** is the largest gain under a regime change. On the test set, LightGBM global goes from 29.9 to 26.6 and Ridge from 28.0 to 24.3. The bias of the selected model drops from about −24 to −3.5 €/MWh.
+- **Global LightGBM** beats per-zone models on test (29.9 vs 33.9). It pools four times more data across correlated zones.
+- **Rolling conformal intervals** raise test coverage from about 50% to 74–78%, against an 80% target. The intervals widen when volatility rises.
+- **Economic tests**: 214 PASS, 4 WARN, 4 FAIL. All non-PASS results come from the historical-mean baseline, which never predicts negative prices. For every model, higher forecast load raises the price, more wind lowers it, and a gas shock raises it. LightGBM responds to a gas shock only weakly (+0.4 to +2.3 €/MWh for +10 €/MWh of TTF): the gas price level enters mostly through the 7-day price anchor.
+- **Remaining issue**: the last test months (Oct–Nov 2026) stay difficult, with very high and volatile prices. The best test model (Ridge rolling) is not the one selected on validation, so model selection is not yet robust to regime changes.
 
 ## Getting started
 
 ```bash
 python -m venv .venv && .venv\Scripts\activate        # macOS/Linux: source .venv/bin/activate
-pip install -e ".[dev]"                               # add ",tracking" for MLflow
-pytest                                                # 15 offline tests on synthetic data
+pip install -e ".[dev]"                               # add ",tracking" for MLflow (optional)
+pytest                                                # 21 offline tests on synthetic data
 
 cd src
-python -m dayahead.pipeline                           # full run (first download ≈ 20 min, then cached)
-python -m dayahead.pipeline --areas FR --start 2025-06-01 --no-plots   # quick run
+python -m dayahead.pipeline                           # full run (first download ≈ 20 min, then incremental)
+python -m dayahead.pipeline --areas FR --start 2025-06-01 --no-rolling   # quick run
+cd ..
+streamlit run app/dashboard.py                        # local dashboard on the latest run
 ```
 
-Notebook: `notebooks/01_step1_baselines_linear.ipynb` walks through each step by calling the package functions. On **Databricks**, clone the repository as a Git folder and run the notebook. Set `mlflow.experiment` to an absolute workspace path, and set `delta_output.catalog` / `delta_output.schema` to write Delta tables.
+The dashboard has seven tabs:
+1. **Synthèse**: KPIs and model comparison.
+2. **Réel vs prévu**: actual vs predicted prices, with the P10–P90 band.
+3. **Erreurs et biais**: monthly bias drift, error by hour and by price level.
+4. **Intervalles**: coverage, static vs conformal, over time.
+5. **Explicabilité**: SHAP importance, SHAP beeswarm, linear coefficients.
+6. **Fondamentaux et cohérence**: price vs CCGT marginal cost, price vs residual load, economic tests.
+7. **Qualité**: data-quality and leakage reports.
 
-Outputs: `outputs/<run_id>/` contains clean data, features, predictions (P10/P50/P90), long-format metrics, reports and figures.
+The notebook `notebooks/01_day_ahead_forecasting.ipynb` walks through each step by calling the package functions.
 
-## Limitations and next steps
+Outputs are written to `outputs/<run_id>/` (latest run id in `outputs/LATEST`):
+- predictions with P10/P50/P90;
+- long-format metrics;
+- reports (quality, leakage, coverage, SHAP, economic tests, CV results);
+- figures.
 
-- Add **fuel and carbon prices** (TTF day-ahead, EUA) with their publication times, the main driver of the test-period bias.
-- **Rolling re-training** and adaptive (conformal) intervals to cope with regime changes.
-- Gradient boosting (LightGBM), per-zone vs global models, SHAP. Then neural models (MLP, LSTM/GRU) and quantile losses.
-- Weather forecasts with a proper vintage (issue time), nuclear availability (FR), cross-border capacities.
-- Native 15-minute modelling. Faster incremental ingestion. Monitoring dashboard and automated report.
+## Next steps
+
+- Coal and power futures (front-month) as additional level anchors. Weather forecasts with their issue time. Nuclear availability (FR). Cross-border capacities.
+- Model selection robust to regime changes: pick on rolling-window performance, or ensemble the rolling models.
+- Quantile models (LightGBM quantile loss) compared with conformal intervals.
+- Neural models (MLP, then LSTM/GRU) with MAE or Huber loss.
+- Native 15-minute modelling. Automated daily report.

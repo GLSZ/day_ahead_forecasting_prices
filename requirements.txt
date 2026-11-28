@@ -1,4 +1,4 @@
-# Tested locally with Python 3.13, pandas 2.3.2, numpy 2.2.5, scikit-learn 1.7.2
+# Tested locally with Python 3.13, pandas 2.3.2, numpy 2.2.5, scikit-learn 1.7.2, lightgbm 4.7.0, streamlit 1.50.0
 # Equivalent: pip install -e ".[dev]"   (add ",tracking" for MLflow)
 pandas>=2.0
 numpy>=1.26
@@ -7,6 +7,9 @@ requests>=2.31
 pyarrow>=14
 pyyaml>=6
 matplotlib>=3.8
+lightgbm>=4.0
+streamlit>=1.40
+plotly>=5.20
 pytest>=8
 # Optional
 # mlflow>=2.10
