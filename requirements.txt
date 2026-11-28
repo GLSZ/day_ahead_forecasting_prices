@@ -1,0 +1,13 @@
+# Tested locally with Python 3.13, pandas 2.3.2, numpy 2.2.5, scikit-learn 1.7.2
+# Equivalent: pip install -e ".[dev]"   (add ",tracking" for MLflow)
+pandas>=2.0
+numpy>=1.26
+scikit-learn>=1.3
+requests>=2.31
+pyarrow>=14
+pyyaml>=6
+matplotlib>=3.8
+pytest>=8
+# Optional
+# mlflow>=2.10
+# jupyter

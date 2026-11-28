@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+.pytest_cache/
+*.egg-info/
+# Données téléchargées (Energy-Charts CC BY 4.0 ; Yahoo Finance non redistribuable) : régénérées par le pipeline
+data/
+outputs/
+mlruns/
+mlartifacts/
+.vscode/
+.idea/
+# Documents locaux (notebook d'origine avec traces internes) : jamais publiés
+_private/

@@ -1,0 +1,111 @@
+# =====================================================================
+# Configuration centralisée - Étape 1 (baselines + régression régularisée)
+# Seul fichier à modifier pour changer de zones, de période, de fréquence,
+# de règles de disponibilité ou de paramètres MLflow.
+# =====================================================================
+project_name: dayahead_price_forecasting
+code_version: step1-v1.1
+seed: 42
+
+# ---------- Source ----------
+# Données publiques Energy-Charts (Fraunhofer ISE), licence CC BY 4.0 :
+# prix SDAC Day-Ahead par zone + prévisions J-1 publiées par les gestionnaires de réseau.
+source_mode: energy_charts_api
+
+# ---------- Périmètre ----------
+market_areas:
+  FR:    {bzn: FR,    country: fr, tz: Europe/Paris}
+  DE_LU: {bzn: DE-LU, country: de, tz: Europe/Berlin}
+  BE:    {bzn: BE,    country: be, tz: Europe/Brussels}
+  NL:    {bzn: NL,    country: nl, tz: Europe/Amsterdam}
+start_date: "2023-01-01"     # première date de livraison locale
+end_date: auto               # "auto" = veille (Europe/Brussels) ; sinon "AAAA-MM-JJ" (incluse)
+warmup_days: 28              # jours exclus de la modélisation (fenêtres glissantes incomplètes)
+
+# ---------- Cible / fréquence / horizon ----------
+target_col: day_ahead_price_eur_mwh
+model_freq_min: 60           # v1 au pas horaire : les quarts d'heure sont moyennés
+horizon_days: 1              # J+1
+forecast_creation_local_time: "11:00"   # en D-horizon, avant la fermeture SDAC (12:00 CET)
+forecast_creation_tz: Europe/Brussels
+fundamental_forecasts: [load, solar, wind_onshore, wind_offshore]
+technical_price_bounds: [-500.0, 4000.0]   # bornes de signalement (aucune suppression)
+
+# ---------- Disponibilité des données (contrôle anti-fuite) ----------
+# Une donnée relative au jour de livraison d est disponible à (d - days_before) à `time` dans `tz`.
+strict_availability: false   # true : prévisions éolien/solaire supposées publiées à 18:00 -> exclues
+availability_rules:
+  price:    {days_before: 1, time: "12:45", tz: Europe/Brussels, status: MARKET_RULE,
+             note: "Résultats SDAC du jour d publiés vers 12:45 CET en d-1"}
+  load_fc:  {days_before: 1, time: "10:00", tz: Europe/Brussels, status: REGULATORY,
+             note: "Règl. (UE) 543/2013 art. 6 : au plus tard 2 h avant la fermeture du guichet DA"}
+  res_fc:   {days_before: 1, time: "10:00", tz: Europe/Brussels, status: ASSUMED,
+             note: "Art. 14 : limite 18:00 d-1 ; publication observée avant le guichet"}
+  calendar: {days_before: null, time: null, tz: null, status: DETERMINISTIC, note: "Connu à l'avance"}
+  fuel:     {days_before: 0, time: "19:00", tz: Europe/Amsterdam, status: ASSUMED,
+             note: "Clôture du jour de cotation t publiée le soir de t ; feature = dernière clôture <= D-2"}
+
+# ---------- Combustibles (Yahoo Finance, usage personnel ; cache local non publié) ----------
+fuels:
+  enabled: true
+  lag_days: 2                # dernière clôture disponible à J-1 11:00 pour une livraison en D : jour de cotation <= D-2
+  series:
+    ttf: {ticker: "TTF=F", unit: EUR/MWh, note: "Future TTF néerlandais, échéance la plus proche (ICE Endex)"}
+    eua: {ticker: "CO2.L", unit: EUR/t,   note: "ETC physique adossé à des EUA (SparkChange), proxy du prix spot EUA"}
+  ccgt_efficiency: 0.50      # rendement électrique d'un CCGT
+  ccgt_emission_t_per_mwh: 0.37   # tCO2 par MWh électrique
+
+# ---------- Ingestion incrémentale ----------
+ingestion:
+  store_dir: data/raw        # un fichier Parquet par série + couverture mémorisée (_coverage.json)
+  refresh_last_days: 3       # re-télécharge les derniers jours (révisions tardives)
+  pause_s: 1.0               # délai entre requêtes (l'API Energy-Charts limite le débit : HTTP 429)
+  chunk_months: 12
+
+# ---------- Découpage et modèles ----------
+split: {train: 0.70, val: 0.15, test: 0.15}
+cv_n_folds: 4
+ridge_alphas: [1.0, 10.0, 100.0, 1000.0, 3000.0, 10000.0, 30000.0]
+enet_grid: {alpha: [0.1, 0.3, 1.0, 3.0], l1_ratio: [0.5, 0.9, 1.0]}
+lgbm_grid:                   # petite grille, évaluée par CV walk-forward sur le train
+  - {num_leaves: 31, learning_rate: 0.05, n_estimators: 400, min_child_samples: 50}
+  - {num_leaves: 63, learning_rate: 0.05, n_estimators: 400, min_child_samples: 50}
+  - {num_leaves: 31, learning_rate: 0.03, n_estimators: 800, min_child_samples: 100}
+lgbm_fixed: {subsample: 0.8, subsample_freq: 1, colsample_bytree: 0.8, reg_lambda: 1.0}
+
+# Modèles entraînés. anchor = variante « écart au niveau récent » : cible = prix - ancre (feature connue à J-1),
+# prévision = sortie du modèle + ancre. Indispensable pour LightGBM, qui n'extrapole pas hors des niveaux appris.
+# scope : zone = un modèle par zone ; global = un seul modèle, zone encodée comme variable catégorielle.
+models:
+  ridge:       {kind: ridge,      scope: zone}
+  elasticnet:  {kind: elasticnet, scope: zone}
+  ridge_delta: {kind: ridge,      scope: zone,   anchor: price_7d_mean}
+  lgbm_zone:   {kind: lgbm,       scope: zone,   anchor: price_7d_mean}
+  lgbm_global: {kind: lgbm,       scope: global, anchor: price_7d_mean}
+
+# Réentraînement glissant : ré-estimation au début de chaque mois de val + test, avec les seules données
+# antérieures (hyperparamètres figés, choisis par la CV du train). Modèles évalués sous le nom <modèle>_roll.
+rolling:
+  enabled: true
+  window_months: null        # null = fenêtre croissante ; sinon nombre de mois d'historique
+  models: [ridge, ridge_delta, lgbm_global]
+
+# Intervalles conformes glissants : quantiles des résidus hors échantillon des `window_days` jours précédents
+conformal: {window_days: 28, min_obs: 168}
+shap_sample: 3000           # lignes du test utilisées pour l'analyse SHAP
+peak_hours_local: [8, 19]    # heures de pointe : 8h-19h locales, jours ouvrés
+interval_quantiles: [0.10, 0.50, 0.90]
+
+# ---------- Chemins (relatifs à la racine du projet) ----------
+paths:
+  cache_dir: data/cache
+  output_dir: outputs
+
+# ---------- MLflow (optionnel : ignoré si mlflow n'est pas installé) ----------
+mlflow:
+  enabled: true
+  tracking_uri: null         # null = défaut (./mlruns en local, workspace sur Databricks)
+  experiment: dayahead_price_forecasting   # sur Databricks : chemin absolu, ex. /Users/<vous>/dayahead_price_forecasting
+
+# ---------- Stockage Delta (optionnel, uniquement avec une session Spark) ----------
+delta_output: {catalog: null, schema: null, table_prefix: dap_}
